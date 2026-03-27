@@ -2,105 +2,180 @@ from flask import Flask, request, render_template, make_response, session, redir
 import datetime
 import threading
 
-app = Flask(__name__)
-
-app.secret_key = 'super_secret_key_cho_do_an'
-
 # =====================================================================#
 #                            CẤU HÌNH ĐỒ ÁN                            #
 # =====================================================================#
 
-# Nếu True: Cookie chỉ được gửi qua HTTPS. Nếu False: Cookie gửi được qua cả HTTP.
-ENABLE_HSTS = False 
+# MODE:
+# - "http_only"      : Chỉ chạy HTTP, không redirect sang HTTPS
+# - "https_only"     : Chỉ chạy HTTPS
+# - "http_to_https"  : HTTP sẽ redirect sang HTTPS
+MODE = "http_to_https"
 
-# Demo: Khi bị SSL Stripping (ép xuống HTTP), nếu cờ này là False, Cookie sẽ bị lộ!
-SECURE_COOKIE = False 
+# Nếu True: gửi header HSTS trên HTTPS
+ENABLE_HSTS = False
 
-app.config['SESSION_COOKIE_SECURE'] = SECURE_COOKIE
-app.config['SESSION_COOKIE_HTTPONLY'] = True
+# Nếu True: cookie chỉ gửi qua HTTPS
+# Nếu False: cookie gửi được cả HTTP và HTTPS
+SECURE_COOKIE = False
 
-@app.route('/', methods=['GET'])
-def home():
-    if 'logged_in' in session:
-        return redirect(url_for('dashboard'))
-        
-    response = make_response(render_template('index.html'))
-    if ENABLE_HSTS:
-        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+HTTPS_PORT = 4433
+HTTP_PORT = 8080
+
+CERT_FILE = "cert.pem"
+KEY_FILE = "key.pem"
+
+SECRET_KEY = "super_secret_key_cho_do_an"
+
+# =====================================================================#
+#                           APP CHÍNH                                  #
+# =====================================================================#
+
+app = Flask(__name__)
+app.secret_key = SECRET_KEY
+
+app.config["SESSION_COOKIE_SECURE"] = SECURE_COOKIE
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+def add_security_headers(response):
+    """
+    Chỉ thêm HSTS khi:
+    - ENABLE_HSTS = True
+    - đang chạy trên HTTPS
+    """
+    if ENABLE_HSTS and request.is_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
-@app.route('/login', methods=['POST'])
+
+@app.route("/", methods=["GET"])
+def home():
+    if session.get("logged_in"):
+        return redirect(url_for("dashboard"))
+
+    response = make_response(render_template("index.html"))
+    return add_security_headers(response)
+
+
+@app.route("/login", methods=["POST"])
 def login():
-    username = request.form.get('username')
-    password = request.form.get('password')
-    
-    # 1. TÍNH NĂNG GHI LOG RA FILE TEXT
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "").strip()
+
     time_now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     log_data = f"[{time_now}] Nạn nhân đăng nhập -> Username: {username} | Password: {password}\n"
-    
+
     with open("hacked_data.txt", "a", encoding="utf-8") as file:
         file.write(log_data)
-        
+
     print(f"\n[!] BẮT ĐƯỢC MẬT KHẨU: {username} / {password} (Đã lưu vào hacked_data.txt)")
 
-    # 2. TẠO SESSION (Phiên đăng nhập)
-    if password == '123456':
-        session['logged_in'] = True
-        session['username'] = username
-        return redirect(url_for('dashboard'))
-    else:
-        return "<h3 style='color:red;'>Sai mật khẩu! Hãy thử lại với pass là 123456.</h3>"
+    if password == "123456":
+        session["logged_in"] = True
+        session["username"] = username
+        return redirect(url_for("dashboard"))
 
-@app.route('/dashboard')
+    return "<h3 style='color:red;'>Sai mật khẩu! Hãy thử lại với pass là 123456.</h3>"
+
+
+@app.route("/dashboard", methods=["GET"])
 def dashboard():
-    if 'logged_in' not in session:
-        return redirect(url_for('home'))
-        
-    user = session.get('username', 'Admin')
-    response = make_response(render_template('dashboard.html', username=user))
-    
-    if ENABLE_HSTS:
-        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
-        
-    return response
+    if not session.get("logged_in"):
+        return redirect(url_for("home"))
 
-@app.route('/logout')
+    user = session.get("username", "Admin")
+    response = make_response(render_template("dashboard.html", username=user))
+    return add_security_headers(response)
+
+
+@app.route("/logout", methods=["GET"])
 def logout():
     session.clear()
-    return redirect(url_for('home'))
+    return redirect(url_for("home"))
 
 
 # =====================================================================#
-#              HTTP -> HTTPS REDIRECT SERVER                            #
+#                    APP REDIRECT HTTP -> HTTPS                        #
 # =====================================================================#
-redirect_app = Flask(__name__)
 
-@redirect_app.route('/', defaults={'path': ''})
-@redirect_app.route('/<path:path>')
+redirect_app = Flask("redirect_app")
+
+
+@redirect_app.route("/", defaults={"path": ""})
+@redirect_app.route("/<path:path>")
 def redirect_to_https(path):
-    """Chuyển hướng tất cả HTTP sang HTTPS (đây là chỗ attacker sẽ strip SSL)"""
-    host = request.host.split(':')[0]
-    url = f"https://{host}:4433/{path}"
-    return redirect(url, code=301)
+    """
+    Chuyển toàn bộ HTTP sang HTTPS.
+    Dùng cho mode: http_to_https
+    """
+    host = request.host.split(":")[0]
+    query_string = request.query_string.decode("utf-8")
+
+    https_url = f"https://{host}:{HTTPS_PORT}/{path}"
+    if query_string:
+        https_url = f"{https_url}?{query_string}"
+
+    return redirect(https_url, code=301)
+
 
 def run_http_redirect():
-    """Chạy server HTTP trên port 80 để redirect sang HTTPS"""
-    redirect_app.run(host='0.0.0.0', port=80, debug=False)
+    redirect_app.run(host="0.0.0.0", port=HTTP_PORT, debug=False, use_reloader=False)
 
-if __name__ == '__main__':
-    print("="*60)
-    print("  KHỞI ĐỘNG MÁY CHỦ VICTIM (SSL Stripping Lab)")
-    print("="*60)
-    print(f"  HSTS: {'BẬT ✓' if ENABLE_HSTS else 'TẮT ✗ (Dễ bị SSL Stripping!)'}")
-    print(f"  Secure Cookie: {'BẬT ✓ (An toàn)' if SECURE_COOKIE else 'TẮT ✗ (Dễ bị Session Hijacking!)'}")
-    print("-"*60)
-    print("  [HTTP]  http://0.0.0.0:80   → Redirect sang HTTPS")
-    print("  [HTTPS] https://0.0.0.0:4433 → Server chính")
-    print("="*60)
 
-    # Chạy HTTP redirect server trên thread riêng
-    http_thread = threading.Thread(target=run_http_redirect, daemon=True)
-    http_thread.start()
+# =====================================================================#
+#                       HÀM KHỞI ĐỘNG SERVER                           #
+# =====================================================================#
 
-    # Chạy HTTPS server chính với cert đã tạo
-    app.run(host='0.0.0.0', port=4433, ssl_context=('cert.pem', 'key.pem'))
+def print_banner():
+    print("=" * 70)
+    print("               KHỞI ĐỘNG WEB LAB SSL STRIPPING")
+    print("=" * 70)
+    print(f"MODE          : {MODE}")
+    print(f"HSTS          : {'BẬT ✓' if ENABLE_HSTS else 'TẮT ✗'}")
+    print(f"SECURE COOKIE : {'BẬT ✓' if SECURE_COOKIE else 'TẮT ✗'}")
+    print("-" * 70)
+
+    if MODE == "http_only":
+        print(f"[HTTP ] http://0.0.0.0:{HTTP_PORT}")
+        print("       → Chỉ chạy HTTP, không redirect")
+    elif MODE == "https_only":
+        print(f"[HTTPS] https://0.0.0.0:{HTTPS_PORT}")
+        print("       → Chỉ chạy HTTPS")
+    elif MODE == "http_to_https":
+        print(f"[HTTP ] http://0.0.0.0:{HTTP_PORT}")
+        print(f"[HTTPS] https://0.0.0.0:{HTTPS_PORT}")
+        print("       → HTTP sẽ redirect sang HTTPS")
+    else:
+        print("LỖI: MODE không hợp lệ. Dùng một trong: http_only, https_only, http_to_https")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    print_banner()
+
+    if MODE == "http_only":
+        app.run(host="0.0.0.0", port=HTTP_PORT, debug=False)
+
+    elif MODE == "https_only":
+        app.run(
+            host="0.0.0.0",
+            port=HTTPS_PORT,
+            debug=False,
+            ssl_context=(CERT_FILE, KEY_FILE)
+        )
+
+    elif MODE == "http_to_https":
+        http_thread = threading.Thread(target=run_http_redirect, daemon=True)
+        http_thread.start()
+
+        app.run(
+            host="0.0.0.0",
+            port=HTTPS_PORT,
+            debug=False,
+            ssl_context=(CERT_FILE, KEY_FILE)
+        )
+
+    else:
+        raise ValueError("MODE phải là: 'http_only', 'https_only', hoặc 'http_to_https'")
